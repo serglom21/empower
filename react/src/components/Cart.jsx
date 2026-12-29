@@ -10,7 +10,7 @@ import { getTag } from '../utils/utils';
 
 function Cart({ cart, removeProduct, addProduct }) {
   const itemsInCart = countItemsInCart(cart);
-  let tags = { 'backendType': getTag('backendType'), 'cexp': getTag('cexp'), 'items_in_cart': itemsInCart };
+  let tags = { 'backendType': getTag('backendType'), 'cexp': getTag('cexp'), 'items_in_cart': itemsInCart, 'cart_total': cart.total };
   const span = Sentry.startInactiveSpan({ name: "items_added_to_cart", op: "function"});
   span.setAttributes(tags);
   span.end();

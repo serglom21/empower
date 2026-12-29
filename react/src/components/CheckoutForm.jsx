@@ -83,7 +83,7 @@ function CheckoutForm({ backend, rageclick, checkout_success, cart }) {
 
     const response = await fetch(backend + '/checkout?v2=true', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-checkout-source': 'web' },
       body: JSON.stringify({
         cart: cart,
         form: form,
@@ -98,6 +98,17 @@ function CheckoutForm({ backend, rageclick, checkout_success, cart }) {
       return res;
     });
     if (!response.ok) {
+      const failureKind = response.error ? 'network_error' : 'http_error';
+      checkout_span.setAttribute('checkout.outcome', failureKind);
+      if (response.status !== undefined) {
+        checkout_span.setAttribute('checkout.http_status', response.status);
+      }
+      checkout_span.setStatus({ code: 2, message: failureKind });
+      Sentry.metrics.distribution('checkout_submit.order_value', cart.total, {
+        unit: 'none',
+        attributes: { outcome: failureKind, http_status: String(response.status ?? 'none'), currency: 'USD' },
+      });
+
       checkout_span.setAttribute("checkout_submit.error", 1);
       Sentry.metrics.count("checkout_submit.error", 1);
 
@@ -120,6 +131,20 @@ function CheckoutForm({ backend, rageclick, checkout_success, cart }) {
     } else {
       checkout_span.setAttribute("checkout_submit.success", 1)
       Sentry.metrics.count("checkout_submit.success", 1);
+
+      const body = await response.clone().json().catch(() => ({}));
+      const outcome = body.status === 'partial' || body.status === 'failed' ? body.status : 'success';
+      checkout_span.setAttribute('checkout.outcome', outcome);
+      if (outcome !== 'success') {
+        checkout_span.setAttribute('checkout.out_of_stock_count', (body.out_of_stock || []).length);
+      }
+      if (outcome === 'failed') {
+        checkout_span.setStatus({ code: 2, message: 'failed' });
+      }
+      Sentry.metrics.distribution('checkout_submit.order_value', cart.total, {
+        unit: 'none',
+        attributes: { outcome, http_status: '200', currency: 'USD' },
+      });
     }
 
     return response;
@@ -199,7 +224,11 @@ function CheckoutForm({ backend, rageclick, checkout_success, cart }) {
       try {
         await checkout(cart, span);
       } catch (error) {
-        Sentry.captureException(error, withCurrentLocation());
+        Sentry.withScope((scope) => {
+          scope.setTag('checkout.outcome', 'http_error');
+          scope.setContext('checkout', { order_total: cart.total, item_count: countItemsInCart(cart), backend: getTag('backendType') });
+          Sentry.captureException(error, withCurrentLocation());
+        });
         hadError = true;
       }
       setLoading(false);
