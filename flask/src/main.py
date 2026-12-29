@@ -232,7 +232,7 @@ def enqueue():
 def checkout():
     logger.info('Received /checkout endpoint request')
 
-
+    set_journey_result("checkout", "failed", "unexpected_error")
 
     try:
         evaluate_statsig_flags()
@@ -244,6 +244,7 @@ def checkout():
     cart = order["cart"]
     form = order["form"]
     validate_inventory = True if "validate_inventory" not in order else order["validate_inventory"] == "true"
+    set_journey_result("checkout", "failed", "unexpected_error", order_total=_cart_total(cart))
 
     logger.info('Processing /checkout - validating order details')
 
@@ -251,7 +252,11 @@ def checkout():
     try:
         inventory = get_inventory(cart)
     except Exception as err:
-        logger.error('Failed to get inventory')
+        set_journey_result("checkout", "failed", "inventory_lookup_error", order_total=_cart_total(cart))
+        logger.error('Failed to get inventory', extra={
+            'checkout.failure_reason': 'inventory_lookup_error',
+            'checkout.order_total': _cart_total(cart),
+        })
         raise (err)
 
 
@@ -275,19 +280,25 @@ def checkout():
                         title = list(filter(lambda x: x['id'] == product_id, cart['items']))[0]['title']
                         out_of_stock.append(title)
     except Exception as err:
-
-        logger.error('Failed to validate inventory with cart: %s', cart)
+        set_journey_result("checkout", "failed", "inventory_validation_error", order_total=_cart_total(cart))
+        logger.error('Failed to validate inventory', extra={
+            'checkout.failure_reason': 'inventory_validation_error',
+            'checkout.order_total': _cart_total(cart),
+        })
         raise Exception("Error validating enough inventory for product") from err
 
     if len(out_of_stock) == 0:
+        set_journey_result("checkout", "completed", order_total=_cart_total(cart))
         sentry_sdk.metrics.distribution("checkout.captured.revenue", cart["total"], unit="none")
         result = {'status': 'success'}
         logging.info("Checkout successful")
     else:
         # react doesn't handle these yet, shows "Checkout complete" as long as it's HTTP 200
         if fulfilled_count == 0:
+            set_journey_result("checkout", "rejected", "out_of_stock", order_total=_cart_total(cart))
             result = {'status': 'failed'} # All items are out of stock
         else:
+            set_journey_result("checkout", "partial", "out_of_stock", order_total=_cart_total(cart))
             result = {'status': 'partial', 'out_of_stock': out_of_stock}
 
     return make_response(json.dumps(result))
@@ -478,12 +489,14 @@ def apply_promo_code():
         
         if not promo_code:
             logger.warning('[/apply-promo-code] bad request - missing value parameter')
+            set_root_data("checkout", "promo_result", "invalid_request")
             return '', 400
         
         promo_code_data = get_promo_code(promo_code)
         
         if not promo_code_data:
             logger.warning('[/apply-promo-code] code not found: %s', promo_code)
+            set_root_data("checkout", "promo_result", "not_found")
             return jsonify({
                 "error": {
                     "code": "not_found",
@@ -496,6 +509,7 @@ def apply_promo_code():
         
         if promo_dict.get('expires_at') and promo_dict['expires_at'] <= datetime.now():
             logger.warning('[/apply-promo-code] code has expired: %s', promo_code)
+            set_root_data("checkout", "promo_result", "expired")
             return jsonify({
                 "error": {
                     "code": "expired",
@@ -505,6 +519,7 @@ def apply_promo_code():
         
         logger.info('[/apply-promo-code] valid code found: %s', promo_dict)
         
+        set_root_data("checkout", "promo_result", "applied")
         return jsonify({
             "success": True,
             "promo_code": {
@@ -515,6 +530,7 @@ def apply_promo_code():
         }), 200
         
     except Exception as err:
+        set_root_data("checkout", "promo_result", "error")
         sentry_sdk.capture_exception(err)
         return '', 500
 
