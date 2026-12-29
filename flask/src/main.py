@@ -197,6 +197,45 @@ def enqueue():
     return jsonify({"status": "success"}), 200
 
 
+def record_checkout_outcome(attrs, outcome, failure_stage=None):
+    """Writes one checkout outcome to span, error scope, metrics and logs.
+    Called exactly once per /checkout request."""
+    attrs = {**attrs, "checkout.outcome": outcome}
+    sentry_sdk.set_tag("checkout.outcome", outcome)
+    if failure_stage is not None:
+        attrs["checkout.failure_stage"] = failure_stage
+        sentry_sdk.set_tag("checkout.failure_stage", failure_stage)
+    sentry_sdk.set_context("checkout", attrs)          # shows on the error event
+
+    span = sentry_sdk.get_current_span()               # the http.server span
+    if span is not None:
+        for key, value in attrs.items():
+            span.set_data(key, value)
+        if outcome == "error":
+            span.set_data("http.response.status_code", 500)
+
+    def header(name, default):
+        value = request.headers.get(name)
+        return default if value in (None, "", "undefined") else value
+
+    metric_attrs = {
+        "outcome": outcome,
+        "failure_stage": failure_stage or "none",
+        "source": attrs["checkout.source"],
+        "validate_inventory": attrs["checkout.validate_inventory"],
+        "customerType": header("customerType", "unknown"),
+        "cexp": header("cexp", "none"),
+    }
+    sentry_sdk.metrics.count("checkout.result", 1, attributes=metric_attrs)
+    sentry_sdk.metrics.distribution(
+        "checkout.order_value", attrs["checkout.order_total"], unit="none",
+        attributes={**metric_attrs, "currency": "USD"})
+
+    log = {"success": sentry_sdk.logger.info, "partial": sentry_sdk.logger.warning,
+           "failed": sentry_sdk.logger.warning, "error": sentry_sdk.logger.error}[outcome]
+    log("Checkout outcome: " + outcome, attributes=attrs)
+
+
 @app.route('/checkout', methods=['POST'])
 def checkout():
     logger.info('Received /checkout endpoint request')
@@ -214,6 +253,18 @@ def checkout():
     form = order["form"]
     validate_inventory = True if "validate_inventory" not in order else order["validate_inventory"] == "true"
 
+    checkout_attrs = {
+        "checkout.order_total": cart["total"],                       # whole USD
+        "checkout.item_count": sum(cart["quantities"].values()),
+        "checkout.line_count": len(cart["items"]),
+        "checkout.validate_inventory": validate_inventory,
+        "checkout.source": request.headers.get("x-checkout-source", "unknown"),
+    }
+    checkout_span = sentry_sdk.get_current_span()
+    if checkout_span is not None:
+        for key, value in checkout_attrs.items():
+            checkout_span.set_data(key, value)
+
     logger.info('Processing /checkout - validating order details')
 
     inventory = []
@@ -221,6 +272,7 @@ def checkout():
         inventory = get_inventory(cart)
     except Exception as err:
         logger.error('Failed to get inventory')
+        record_checkout_outcome(checkout_attrs, "error", failure_stage="get_inventory")
         raise (err)
 
 
@@ -246,10 +298,12 @@ def checkout():
     except Exception as err:
 
         logger.error('Failed to validate inventory with cart: %s', cart)
+        record_checkout_outcome(checkout_attrs, "error", failure_stage="validate_inventory")
         raise Exception("Error validating enough inventory for product") from err
 
     if len(out_of_stock) == 0:
         sentry_sdk.metrics.distribution("checkout.captured.revenue", cart["total"], unit="none")
+        record_checkout_outcome(checkout_attrs, "success")
         result = {'status': 'success'}
         logging.info("Checkout successful")
     else:
@@ -258,6 +312,8 @@ def checkout():
             result = {'status': 'failed'} # All items are out of stock
         else:
             result = {'status': 'partial', 'out_of_stock': out_of_stock}
+        sentry_sdk.set_context("checkout_stock", {"out_of_stock": out_of_stock, "fulfilled_count": fulfilled_count})
+        record_checkout_outcome(checkout_attrs, result["status"])   # "failed" or "partial"
 
     return make_response(json.dumps(result))
 
