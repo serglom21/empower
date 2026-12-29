@@ -6,7 +6,7 @@ import time
 import redis
 import logging
 from datetime import datetime
-from flask import Flask, json, jsonify, request, make_response, send_from_directory
+from flask import Flask, json, jsonify, request, make_response, send_from_directory, g
 from flask_caching import Cache
 from statsig.statsig_user import StatsigUser
 from statsig import statsig, StatsigOptions, StatsigEnvironmentTier
@@ -43,6 +43,37 @@ EXTREMELY_SLOW_PROFILE = 24
 PAYMENT_PROVIDER_TIMEOUT = 5 # seconds
 MOCK_PAYMENT_PROVIDER_DELAY = 6
 CANCELLABLE_ORDER_STATUSES = ["processing", "cancel_requested"]
+
+
+def _cart_total(obj):
+    """Numeric obj["total"], else None. Used for carts and orders."""
+    try:
+        total = obj["total"]
+        return total if isinstance(total, (int, float)) and not isinstance(total, bool) else None
+    except Exception:
+        return None
+
+
+def set_root_data(prefix, key, value):
+    """Telemetry only. Never raises, never changes the response."""
+    try:
+        root = sentry_sdk.get_current_scope().transaction
+        if root is not None and value is not None:
+            root.set_data(prefix + "." + key, value)
+    except Exception:
+        pass
+
+
+def set_journey_result(prefix, outcome, reason=None, **values):
+    try:
+        set_root_data(prefix, "outcome", outcome)
+        set_root_data(prefix, "failure_reason", reason or "none")
+        for key, value in values.items():
+            set_root_data(prefix, key, value)
+        sentry_sdk.set_tag(prefix + ".failure_reason", reason or "none")
+        setattr(g, prefix + "_result", (outcome, reason or "none"))
+    except Exception:
+        pass
 
 
 def before_send(event, hint):
@@ -660,3 +691,23 @@ def sentry_event_context():
 
     if cexp not in [None, "undefined"]:
         sentry_sdk.set_tag("cexp", cexp)
+
+
+@app.teardown_request
+def emit_journey_results(exc):
+    try:
+        for prefix in ("checkout", "order_cancel", "subscribe"):
+            result = getattr(g, prefix + "_result", None)
+            if result is None:
+                continue
+            outcome, reason = result
+            if outcome != "queued":
+                attributes = {prefix + ".outcome": outcome}
+                if reason != "none":
+                    attributes[prefix + ".failure_reason"] = reason
+                sentry_sdk.metrics.count(prefix + ".runs", 1, attributes=attributes)
+            if exc is not None:
+                root_cause = exc.__cause__ or exc
+                set_root_data(prefix, "error_type", type(root_cause).__name__)
+    except Exception:
+        pass
