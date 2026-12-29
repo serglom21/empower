@@ -6,7 +6,7 @@ import time
 import redis
 import logging
 from datetime import datetime
-from flask import Flask, json, jsonify, request, make_response, send_from_directory
+from flask import Flask, json, jsonify, request, make_response, send_from_directory, g
 from flask_caching import Cache
 from statsig.statsig_user import StatsigUser
 from statsig import statsig, StatsigOptions, StatsigEnvironmentTier
@@ -43,6 +43,37 @@ EXTREMELY_SLOW_PROFILE = 24
 PAYMENT_PROVIDER_TIMEOUT = 5 # seconds
 MOCK_PAYMENT_PROVIDER_DELAY = 6
 CANCELLABLE_ORDER_STATUSES = ["processing", "cancel_requested"]
+
+
+def _cart_total(obj):
+    """Numeric obj["total"], else None. Used for carts and orders."""
+    try:
+        total = obj["total"]
+        return total if isinstance(total, (int, float)) and not isinstance(total, bool) else None
+    except Exception:
+        return None
+
+
+def set_root_data(prefix, key, value):
+    """Telemetry only. Never raises, never changes the response."""
+    try:
+        root = sentry_sdk.get_current_scope().transaction
+        if root is not None and value is not None:
+            root.set_data(prefix + "." + key, value)
+    except Exception:
+        pass
+
+
+def set_journey_result(prefix, outcome, reason=None, **values):
+    try:
+        set_root_data(prefix, "outcome", outcome)
+        set_root_data(prefix, "failure_reason", reason or "none")
+        for key, value in values.items():
+            set_root_data(prefix, key, value)
+        sentry_sdk.set_tag(prefix + ".failure_reason", reason or "none")
+        setattr(g, prefix + "_result", (outcome, reason or "none"))
+    except Exception:
+        pass
 
 
 def before_send(event, hint):
@@ -188,9 +219,15 @@ app = CORSWSGIWrapper(app)
 def enqueue():
     logger.info('Received /enqueue endpoint request')
 
+    set_journey_result("subscribe", "failed", "unexpected_error")
+
     body = json.loads(request.data)
     email = body['email']
     r = sendEmail.apply_async(args=[email], queue='celery-new-subscriptions')
+
+    set_root_data("subscribe", "task_id", r.id)
+    set_journey_result("subscribe", "queued")
+    set_root_data("journey", "instrumented_by", "sentry-instrument-journeys")
 
     logger.info('Completed /enqueue request - email task enqueued')
 
@@ -201,7 +238,7 @@ def enqueue():
 def checkout():
     logger.info('Received /checkout endpoint request')
 
-
+    set_journey_result("checkout", "failed", "unexpected_error")
 
     try:
         evaluate_statsig_flags()
@@ -213,6 +250,7 @@ def checkout():
     cart = order["cart"]
     form = order["form"]
     validate_inventory = True if "validate_inventory" not in order else order["validate_inventory"] == "true"
+    set_journey_result("checkout", "failed", "unexpected_error", order_total=_cart_total(cart))
 
     logger.info('Processing /checkout - validating order details')
 
@@ -220,7 +258,11 @@ def checkout():
     try:
         inventory = get_inventory(cart)
     except Exception as err:
-        logger.error('Failed to get inventory')
+        set_journey_result("checkout", "failed", "inventory_lookup_error", order_total=_cart_total(cart))
+        logger.error('Failed to get inventory', extra={
+            'checkout.failure_reason': 'inventory_lookup_error',
+            'checkout.order_total': _cart_total(cart),
+        })
         raise (err)
 
 
@@ -244,19 +286,25 @@ def checkout():
                         title = list(filter(lambda x: x['id'] == product_id, cart['items']))[0]['title']
                         out_of_stock.append(title)
     except Exception as err:
-
-        logger.error('Failed to validate inventory with cart: %s', cart)
+        set_journey_result("checkout", "failed", "inventory_validation_error", order_total=_cart_total(cart))
+        logger.error('Failed to validate inventory', extra={
+            'checkout.failure_reason': 'inventory_validation_error',
+            'checkout.order_total': _cart_total(cart),
+        })
         raise Exception("Error validating enough inventory for product") from err
 
     if len(out_of_stock) == 0:
+        set_journey_result("checkout", "completed", order_total=_cart_total(cart))
         sentry_sdk.metrics.distribution("checkout.captured.revenue", cart["total"], unit="none")
         result = {'status': 'success'}
         logging.info("Checkout successful")
     else:
         # react doesn't handle these yet, shows "Checkout complete" as long as it's HTTP 200
         if fulfilled_count == 0:
+            set_journey_result("checkout", "rejected", "out_of_stock", order_total=_cart_total(cart))
             result = {'status': 'failed'} # All items are out of stock
         else:
+            set_journey_result("checkout", "partial", "out_of_stock", order_total=_cart_total(cart))
             result = {'status': 'partial', 'out_of_stock': out_of_stock}
 
     return make_response(json.dumps(result))
@@ -447,12 +495,14 @@ def apply_promo_code():
         
         if not promo_code:
             logger.warning('[/apply-promo-code] bad request - missing value parameter')
+            set_root_data("checkout", "promo_result", "invalid_request")
             return '', 400
         
         promo_code_data = get_promo_code(promo_code)
         
         if not promo_code_data:
             logger.warning('[/apply-promo-code] code not found: %s', promo_code)
+            set_root_data("checkout", "promo_result", "not_found")
             return jsonify({
                 "error": {
                     "code": "not_found",
@@ -465,6 +515,7 @@ def apply_promo_code():
         
         if promo_dict.get('expires_at') and promo_dict['expires_at'] <= datetime.now():
             logger.warning('[/apply-promo-code] code has expired: %s', promo_code)
+            set_root_data("checkout", "promo_result", "expired")
             return jsonify({
                 "error": {
                     "code": "expired",
@@ -474,6 +525,7 @@ def apply_promo_code():
         
         logger.info('[/apply-promo-code] valid code found: %s', promo_dict)
         
+        set_root_data("checkout", "promo_result", "applied")
         return jsonify({
             "success": True,
             "promo_code": {
@@ -484,6 +536,7 @@ def apply_promo_code():
         }), 200
         
     except Exception as err:
+        set_root_data("checkout", "promo_result", "error")
         sentry_sdk.capture_exception(err)
         return '', 500
 
@@ -518,13 +571,20 @@ def order_status(order_id):
 def cancel_order(order_id):
     logger.info('[/orders/cancel] request received for order %s', order_id)
 
+    set_journey_result("order_cancel", "failed", "unexpected_error")
+    set_root_data("journey", "instrumented_by", "sentry-instrument-journeys")
+
     order = get_order(order_id)
     if not order:
         logger.warning('[/orders/cancel] order not found: %s', order_id)
+        set_journey_result("order_cancel", "rejected", "not_found")
         return jsonify({"error": {"code": "not_found", "message": "Order not found."}}), 404
+
+    set_root_data("order_cancel", "order_total", _cart_total(order))
 
     if order['status'] not in CANCELLABLE_ORDER_STATUSES:
         logger.warning('[/orders/cancel] order %s is %s, cannot cancel', order_id, order['status'])
+        set_journey_result("order_cancel", "rejected", "not_cancellable")
         return jsonify({
             "error": {
                 "code": "not_cancellable",
@@ -540,7 +600,11 @@ def cancel_order(order_id):
     try:
         refund = refund_payment(order)
     except requests.exceptions.Timeout as err:
-        logger.error('[/orders/cancel] payment provider timed out refunding order %s', order_id)
+        logger.error('Payment provider timed out refunding order', extra={
+            'order_cancel.failure_reason': 'payment_provider_timeout',
+            'order_cancel.order_total': _cart_total(order),
+        })
+        set_journey_result("order_cancel", "failed", "payment_provider_timeout")
         sentry_sdk.capture_exception(err)
         # The refund didn't happen, so neither did the cancellation: the order
         # goes back to processing. The response below still reports it as
@@ -555,6 +619,7 @@ def cancel_order(order_id):
         }), 500
 
     order = set_order_status(order_id, 'cancelled')
+    set_journey_result("order_cancel", "completed")
     logger.info('[/orders/cancel] order %s cancelled', order_id)
     return jsonify({"order": order, "refund": refund})
 
@@ -660,3 +725,23 @@ def sentry_event_context():
 
     if cexp not in [None, "undefined"]:
         sentry_sdk.set_tag("cexp", cexp)
+
+
+@app.teardown_request
+def emit_journey_results(exc):
+    try:
+        for prefix in ("checkout", "order_cancel", "subscribe"):
+            result = getattr(g, prefix + "_result", None)
+            if result is None:
+                continue
+            outcome, reason = result
+            if outcome != "queued":
+                attributes = {prefix + ".outcome": outcome}
+                if reason != "none":
+                    attributes[prefix + ".failure_reason"] = reason
+                sentry_sdk.metrics.count(prefix + ".runs", 1, attributes=attributes)
+            if exc is not None:
+                root_cause = exc.__cause__ or exc
+                set_root_data(prefix, "error_type", type(root_cause).__name__)
+    except Exception:
+        pass

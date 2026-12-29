@@ -47,6 +47,7 @@ function CheckoutForm({ backend, rageclick, checkout_success, cart }) {
   const [promoMessage, setPromoMessage] = useState('');
   const [promoLoading, setPromoLoading] = useState(false);
 
+  let checkoutFailureReason = 'unexpected_error';
 
   async function checkout(cart, checkout_span) {
     console.log("Checkout called with cart:", cart);
@@ -105,6 +106,12 @@ function CheckoutForm({ backend, rageclick, checkout_success, cart }) {
         checkout_span.setAttribute("status", response.status);
         Sentry.metrics.distribution("checkout_submit.status", response.status);
 
+        checkoutFailureReason = response.error ? 'network_error' : 'server_error';
+        checkout_span.setAttributes({
+          'checkout.outcome': 'failed',
+          'checkout.failure_reason': checkoutFailureReason,
+        });
+
         throw new Error([response.status, response.statusText || ' Internal Server Error'].join(' -'));
       } else {
         checkout_span.setAttribute("status", "unknown_error");
@@ -120,6 +127,22 @@ function CheckoutForm({ backend, rageclick, checkout_success, cart }) {
     } else {
       checkout_span.setAttribute("checkout_submit.success", 1)
       Sentry.metrics.count("checkout_submit.success", 1);
+
+      let businessStatus = 'success';
+      try {
+        businessStatus = (await response.clone().json()).status || 'success';
+      } catch (e) {
+        // unreadable body: count as completed, as the app does today
+      }
+      const mapped = {
+        success: ['completed', 'none'],
+        partial: ['partial', 'out_of_stock'],
+        failed: ['rejected', 'out_of_stock'],
+      }[businessStatus] || ['completed', 'none'];
+      checkout_span.setAttributes({
+        'checkout.outcome': mapped[0],
+        'checkout.failure_reason': mapped[1],
+      });
     }
 
     return response;
@@ -188,6 +211,11 @@ function CheckoutForm({ backend, rageclick, checkout_success, cart }) {
       forceTransaction: true,
     }, async (span) => {
       let hadError = false;
+      span.setAttributes({
+        'journey.instrumented_by': 'sentry-instrument-journeys',
+        'checkout.outcome': 'failed',
+        'checkout.failure_reason': 'unexpected_error',
+      });
 
       window.scrollTo({
         top: 0,
@@ -199,7 +227,11 @@ function CheckoutForm({ backend, rageclick, checkout_success, cart }) {
       try {
         await checkout(cart, span);
       } catch (error) {
-        Sentry.captureException(error, withCurrentLocation());
+        Sentry.withScope((scope) => {
+          scope.setTag('checkout.failure_reason', checkoutFailureReason);
+          Sentry.captureException(error, withCurrentLocation());
+        });
+        span.setStatus({ code: 2 });
         hadError = true;
       }
       setLoading(false);

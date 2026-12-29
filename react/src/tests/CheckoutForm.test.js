@@ -7,6 +7,9 @@ import configureStore from 'redux-mock-store';
 import * as Sentry from '@sentry/react';
 
 jest.mock('react-loader-spinner', () => () => <div data-testid="loader" />);
+jest.mock('../utils/statsig', () => ({
+  updateStatsigUserAndEvaluate: jest.fn(() => Promise.resolve()),
+}));
 jest.mock('@sentry/react', () => ({
   ...jest.requireActual('@sentry/react'),
   captureException: jest.fn(),
@@ -44,6 +47,42 @@ describe('CheckoutForm Component', () => {
     // expect(screen.getByText(/Checkout/i)).toBeInTheDocument();
     // expect(screen.getByPlaceholderText(/plant.lover@example.com/i)).toBeInTheDocument();
     // expect(screen.getByPlaceholderText(/123 Main Street/i)).toBeInTheDocument();
+  });
+
+  // Covers the checkout.outcome mapping of the backend's business status
+  // ({status:'partial'} -> partial/out_of_stock), which cannot be exercised
+  // end to end: with inventory validation on, checkout.process_order raises
+  // first (see .agents/journeys/checkout-SPEC.md §7).
+  test('maps a partial checkout response body to checkout.outcome=partial', async () => {
+    const fakeSpan = {
+      setAttribute: jest.fn(),
+      setAttributes: jest.fn(),
+      setStatus: jest.fn(),
+    };
+    Sentry.startSpan.mockImplementation((options, fn) => fn(fakeSpan));
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      clone: () => ({
+        json: () => Promise.resolve({ status: 'partial', out_of_stock: ['Plant Mood'] }),
+      }),
+    });
+
+    render(
+      <Provider store={store}>
+        <Router>
+          <CheckoutForm backend="/api" rageclick={false} />
+        </Router>
+      </Provider>
+    );
+
+    fireEvent.submit(screen.getByRole('button', { name: /Complete order/i }));
+
+    await waitFor(() => {
+      expect(fakeSpan.setAttributes).toHaveBeenCalledWith({
+        'checkout.outcome': 'partial',
+        'checkout.failure_reason': 'out_of_stock',
+      });
+    });
   });
 
 //   test('handles input change', () => {
