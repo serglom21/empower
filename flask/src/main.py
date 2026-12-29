@@ -570,6 +570,23 @@ def order_status(order_id):
     return jsonify({"order": order})
 
 
+def record_cancel_outcome(order, outcome, **extra):
+    attrs = {"order.cancel.outcome": outcome, **extra}
+    if order:
+        attrs.update({"order.id": order["id"], "order.total": order["total"],
+                      "order.status_before": order["status"]})
+    span = sentry_sdk.get_current_span()
+    if span is not None:
+        for key, value in attrs.items():
+            span.set_data(key, value)
+    sentry_sdk.metrics.count("order.cancel.result", 1, attributes={"outcome": outcome})
+    if order:
+        sentry_sdk.metrics.distribution("order.cancel.value", order["total"], unit="none",
+                                        attributes={"outcome": outcome, "currency": "USD"})
+    log = sentry_sdk.logger.error if outcome == "refund_timeout" else sentry_sdk.logger.info
+    log("Order cancel outcome: " + outcome, attributes=attrs)
+
+
 @app.route('/orders/<int:order_id>/cancel', methods=['POST'])
 def cancel_order(order_id):
     logger.info('[/orders/cancel] request received for order %s', order_id)
@@ -577,10 +594,12 @@ def cancel_order(order_id):
     order = get_order(order_id)
     if not order:
         logger.warning('[/orders/cancel] order not found: %s', order_id)
+        record_cancel_outcome(None, "not_found")
         return jsonify({"error": {"code": "not_found", "message": "Order not found."}}), 404
 
     if order['status'] not in CANCELLABLE_ORDER_STATUSES:
         logger.warning('[/orders/cancel] order %s is %s, cannot cancel', order_id, order['status'])
+        record_cancel_outcome(order, "not_cancellable")
         return jsonify({
             "error": {
                 "code": "not_cancellable",
@@ -597,6 +616,7 @@ def cancel_order(order_id):
         refund = refund_payment(order)
     except requests.exceptions.Timeout as err:
         logger.error('[/orders/cancel] payment provider timed out refunding order %s', order_id)
+        sentry_sdk.set_context("order", {"id": order["id"], "total": order["total"], "status_before": "processing"})
         sentry_sdk.capture_exception(err)
         # The refund didn't happen, so neither did the cancellation: the order
         # goes back to processing. The response below still reports it as
@@ -604,6 +624,8 @@ def cancel_order(order_id):
         # afterwards shows it was never cancelled. Also keeps the demo order
         # cancellable on every run without a reseed.
         set_order_status(order_id, 'processing')
+        record_cancel_outcome(order, "refund_timeout",
+                              **{"order.status_reported": "cancel_requested", "order.status_final": "processing"})
         return jsonify({
             "order": order,
             "refund": None,
@@ -612,6 +634,7 @@ def cancel_order(order_id):
 
     order = set_order_status(order_id, 'cancelled')
     logger.info('[/orders/cancel] order %s cancelled', order_id)
+    record_cancel_outcome(order, "cancelled")
     return jsonify({"order": order, "refund": refund})
 
 
@@ -622,6 +645,11 @@ def refund_payment(order):
     # through. PORT is set on Cloud Run, FLASK_LOCAL_PORT when run locally;
     # stripped because local.env's inline comments leave trailing spaces on it.
     port = (os.environ.get("PORT") or os.environ.get("FLASK_LOCAL_PORT")).strip()
+    refund_span = sentry_sdk.get_current_span()
+    if refund_span is not None:
+        refund_span.set_data("refund.amount_cents", order['total'] * 100)
+        refund_span.set_data("refund.provider", "mock_stripe")
+        refund_span.set_data("refund.timeout_seconds", PAYMENT_PROVIDER_TIMEOUT)
     r = requests.post(
         "http://127.0.0.1:%s/mock/stripe/v1/refunds" % port,
         json={"payment_intent": order['payment_intent'], "amount": order['total'] * 100},
