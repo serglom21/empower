@@ -219,9 +219,15 @@ app = CORSWSGIWrapper(app)
 def enqueue():
     logger.info('Received /enqueue endpoint request')
 
+    set_journey_result("subscribe", "failed", "unexpected_error")
+
     body = json.loads(request.data)
     email = body['email']
     r = sendEmail.apply_async(args=[email], queue='celery-new-subscriptions')
+
+    set_root_data("subscribe", "task_id", r.id)
+    set_journey_result("subscribe", "queued")
+    set_root_data("journey", "instrumented_by", "sentry-instrument-journeys")
 
     logger.info('Completed /enqueue request - email task enqueued')
 
