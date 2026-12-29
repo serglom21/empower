@@ -565,13 +565,20 @@ def order_status(order_id):
 def cancel_order(order_id):
     logger.info('[/orders/cancel] request received for order %s', order_id)
 
+    set_journey_result("order_cancel", "failed", "unexpected_error")
+    set_root_data("journey", "instrumented_by", "sentry-instrument-journeys")
+
     order = get_order(order_id)
     if not order:
         logger.warning('[/orders/cancel] order not found: %s', order_id)
+        set_journey_result("order_cancel", "rejected", "not_found")
         return jsonify({"error": {"code": "not_found", "message": "Order not found."}}), 404
+
+    set_root_data("order_cancel", "order_total", _cart_total(order))
 
     if order['status'] not in CANCELLABLE_ORDER_STATUSES:
         logger.warning('[/orders/cancel] order %s is %s, cannot cancel', order_id, order['status'])
+        set_journey_result("order_cancel", "rejected", "not_cancellable")
         return jsonify({
             "error": {
                 "code": "not_cancellable",
@@ -587,7 +594,11 @@ def cancel_order(order_id):
     try:
         refund = refund_payment(order)
     except requests.exceptions.Timeout as err:
-        logger.error('[/orders/cancel] payment provider timed out refunding order %s', order_id)
+        logger.error('Payment provider timed out refunding order', extra={
+            'order_cancel.failure_reason': 'payment_provider_timeout',
+            'order_cancel.order_total': _cart_total(order),
+        })
+        set_journey_result("order_cancel", "failed", "payment_provider_timeout")
         sentry_sdk.capture_exception(err)
         # The refund didn't happen, so neither did the cancellation: the order
         # goes back to processing. The response below still reports it as
@@ -602,6 +613,7 @@ def cancel_order(order_id):
         }), 500
 
     order = set_order_status(order_id, 'cancelled')
+    set_journey_result("order_cancel", "completed")
     logger.info('[/orders/cancel] order %s cancelled', order_id)
     return jsonify({"order": order, "refund": refund})
 
