@@ -23,10 +23,16 @@ function Footer({ errorBoundary, backend }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email }),
       });
+      Sentry.metrics.count('newsletter.subscribe', 1, {
+        attributes: { outcome: resp.ok ? 'queued' : 'http_error', http_status: String(resp.status) },
+      });
       const data = await resp.json();
       console.log(data);
     } catch (err) {
       console.error('Error adding to queue:', err);
+      Sentry.metrics.count('newsletter.subscribe', 1, {
+        attributes: { outcome: 'network_error', http_status: 'none' },
+      });
     }
   }
 

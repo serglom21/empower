@@ -197,6 +197,45 @@ def enqueue():
     return jsonify({"status": "success"}), 200
 
 
+def record_checkout_outcome(attrs, outcome, failure_stage=None):
+    """Writes one checkout outcome to span, error scope, metrics and logs.
+    Called exactly once per /checkout request."""
+    attrs = {**attrs, "checkout.outcome": outcome}
+    sentry_sdk.set_tag("checkout.outcome", outcome)
+    if failure_stage is not None:
+        attrs["checkout.failure_stage"] = failure_stage
+        sentry_sdk.set_tag("checkout.failure_stage", failure_stage)
+    sentry_sdk.set_context("checkout", attrs)          # shows on the error event
+
+    span = sentry_sdk.get_current_span()               # the http.server span
+    if span is not None:
+        for key, value in attrs.items():
+            span.set_data(key, value)
+        if outcome == "error":
+            span.set_data("http.response.status_code", 500)
+
+    def header(name, default):
+        value = request.headers.get(name)
+        return default if value in (None, "", "undefined") else value
+
+    metric_attrs = {
+        "outcome": outcome,
+        "failure_stage": failure_stage or "none",
+        "source": attrs["checkout.source"],
+        "validate_inventory": attrs["checkout.validate_inventory"],
+        "customerType": header("customerType", "unknown"),
+        "cexp": header("cexp", "none"),
+    }
+    sentry_sdk.metrics.count("checkout.result", 1, attributes=metric_attrs)
+    sentry_sdk.metrics.distribution(
+        "checkout.order_value", attrs["checkout.order_total"], unit="none",
+        attributes={**metric_attrs, "currency": "USD"})
+
+    log = {"success": sentry_sdk.logger.info, "partial": sentry_sdk.logger.warning,
+           "failed": sentry_sdk.logger.warning, "error": sentry_sdk.logger.error}[outcome]
+    log("Checkout outcome: " + outcome, attributes=attrs)
+
+
 @app.route('/checkout', methods=['POST'])
 def checkout():
     logger.info('Received /checkout endpoint request')
@@ -214,6 +253,18 @@ def checkout():
     form = order["form"]
     validate_inventory = True if "validate_inventory" not in order else order["validate_inventory"] == "true"
 
+    checkout_attrs = {
+        "checkout.order_total": cart["total"],                       # whole USD
+        "checkout.item_count": sum(cart["quantities"].values()),
+        "checkout.line_count": len(cart["items"]),
+        "checkout.validate_inventory": validate_inventory,
+        "checkout.source": request.headers.get("x-checkout-source", "unknown"),
+    }
+    checkout_span = sentry_sdk.get_current_span()
+    if checkout_span is not None:
+        for key, value in checkout_attrs.items():
+            checkout_span.set_data(key, value)
+
     logger.info('Processing /checkout - validating order details')
 
     inventory = []
@@ -221,6 +272,7 @@ def checkout():
         inventory = get_inventory(cart)
     except Exception as err:
         logger.error('Failed to get inventory')
+        record_checkout_outcome(checkout_attrs, "error", failure_stage="get_inventory")
         raise (err)
 
 
@@ -246,10 +298,12 @@ def checkout():
     except Exception as err:
 
         logger.error('Failed to validate inventory with cart: %s', cart)
+        record_checkout_outcome(checkout_attrs, "error", failure_stage="validate_inventory")
         raise Exception("Error validating enough inventory for product") from err
 
     if len(out_of_stock) == 0:
         sentry_sdk.metrics.distribution("checkout.captured.revenue", cart["total"], unit="none")
+        record_checkout_outcome(checkout_attrs, "success")
         result = {'status': 'success'}
         logging.info("Checkout successful")
     else:
@@ -258,6 +312,8 @@ def checkout():
             result = {'status': 'failed'} # All items are out of stock
         else:
             result = {'status': 'partial', 'out_of_stock': out_of_stock}
+        sentry_sdk.set_context("checkout_stock", {"out_of_stock": out_of_stock, "fulfilled_count": fulfilled_count})
+        record_checkout_outcome(checkout_attrs, result["status"])   # "failed" or "partial"
 
     return make_response(json.dumps(result))
 
@@ -514,6 +570,23 @@ def order_status(order_id):
     return jsonify({"order": order})
 
 
+def record_cancel_outcome(order, outcome, **extra):
+    attrs = {"order.cancel.outcome": outcome, **extra}
+    if order:
+        attrs.update({"order.id": order["id"], "order.total": order["total"],
+                      "order.status_before": order["status"]})
+    span = sentry_sdk.get_current_span()
+    if span is not None:
+        for key, value in attrs.items():
+            span.set_data(key, value)
+    sentry_sdk.metrics.count("order.cancel.result", 1, attributes={"outcome": outcome})
+    if order:
+        sentry_sdk.metrics.distribution("order.cancel.value", order["total"], unit="none",
+                                        attributes={"outcome": outcome, "currency": "USD"})
+    log = sentry_sdk.logger.error if outcome == "refund_timeout" else sentry_sdk.logger.info
+    log("Order cancel outcome: " + outcome, attributes=attrs)
+
+
 @app.route('/orders/<int:order_id>/cancel', methods=['POST'])
 def cancel_order(order_id):
     logger.info('[/orders/cancel] request received for order %s', order_id)
@@ -521,10 +594,12 @@ def cancel_order(order_id):
     order = get_order(order_id)
     if not order:
         logger.warning('[/orders/cancel] order not found: %s', order_id)
+        record_cancel_outcome(None, "not_found")
         return jsonify({"error": {"code": "not_found", "message": "Order not found."}}), 404
 
     if order['status'] not in CANCELLABLE_ORDER_STATUSES:
         logger.warning('[/orders/cancel] order %s is %s, cannot cancel', order_id, order['status'])
+        record_cancel_outcome(order, "not_cancellable")
         return jsonify({
             "error": {
                 "code": "not_cancellable",
@@ -541,6 +616,7 @@ def cancel_order(order_id):
         refund = refund_payment(order)
     except requests.exceptions.Timeout as err:
         logger.error('[/orders/cancel] payment provider timed out refunding order %s', order_id)
+        sentry_sdk.set_context("order", {"id": order["id"], "total": order["total"], "status_before": "processing"})
         sentry_sdk.capture_exception(err)
         # The refund didn't happen, so neither did the cancellation: the order
         # goes back to processing. The response below still reports it as
@@ -548,6 +624,8 @@ def cancel_order(order_id):
         # afterwards shows it was never cancelled. Also keeps the demo order
         # cancellable on every run without a reseed.
         set_order_status(order_id, 'processing')
+        record_cancel_outcome(order, "refund_timeout",
+                              **{"order.status_reported": "cancel_requested", "order.status_final": "processing"})
         return jsonify({
             "order": order,
             "refund": None,
@@ -556,6 +634,7 @@ def cancel_order(order_id):
 
     order = set_order_status(order_id, 'cancelled')
     logger.info('[/orders/cancel] order %s cancelled', order_id)
+    record_cancel_outcome(order, "cancelled")
     return jsonify({"order": order, "refund": refund})
 
 
@@ -566,6 +645,11 @@ def refund_payment(order):
     # through. PORT is set on Cloud Run, FLASK_LOCAL_PORT when run locally;
     # stripped because local.env's inline comments leave trailing spaces on it.
     port = (os.environ.get("PORT") or os.environ.get("FLASK_LOCAL_PORT")).strip()
+    refund_span = sentry_sdk.get_current_span()
+    if refund_span is not None:
+        refund_span.set_data("refund.amount_cents", order['total'] * 100)
+        refund_span.set_data("refund.provider", "mock_stripe")
+        refund_span.set_data("refund.timeout_seconds", PAYMENT_PROVIDER_TIMEOUT)
     r = requests.post(
         "http://127.0.0.1:%s/mock/stripe/v1/refunds" % port,
         json={"payment_intent": order['payment_intent'], "amount": order['total'] * 100},
